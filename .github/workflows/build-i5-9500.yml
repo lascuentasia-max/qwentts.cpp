@@ -1,0 +1,135 @@
+name: Build Qwen3-TTS Intel i5-9500
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Download source code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Optimize CPU threads
+        shell: pwsh
+        run: |
+          $file = "src/backend.h"
+          $source = Get-Content $file -Raw
+
+          $pattern = 'int n = \(int\) std::thread::hardware_concurrency\(\) / 2;'
+
+          if ($source -notmatch $pattern) {
+            throw "CPU thread function not found"
+          }
+
+          $replacement = @'
+          int n = (int) std::thread::hardware_concurrency();
+          const char *env = std::getenv("QWEN_CPU_THREADS");
+          if (env) {
+              int requested = std::atoi(env);
+              if (requested > 0 && requested <= n) {
+                  n = requested;
+              }
+          }
+          '@
+
+          $source = $source -replace $pattern, $replacement
+          Set-Content -Path $file -Value $source -Encoding UTF8
+          git diff -- src/backend.h
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          choco install vulkan-sdk -y --no-progress
+          $sdk = Get-ChildItem C:\VulkanSDK -Directory |
+            Sort-Object Name -Descending |
+            Select-Object -First 1
+          if (-not $sdk) {
+            throw "Vulkan SDK not found"
+          }
+          "VULKAN_SDK=$($sdk.FullName)" >> $env:GITHUB_ENV
+          "$($sdk.FullName)\Bin" >> $env:GITHUB_PATH
+
+      - name: Configure optimized Intel build
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Ninja Multi-Config" `
+            -DGGML_VULKAN=ON `
+            -DGGML_CUDA=OFF `
+            -DGGML_NATIVE=OFF `
+            -DGGML_AVX=ON `
+            -DGGML_AVX2=ON `
+            -DGGML_FMA=ON `
+            -DGGML_F16C=ON `
+            -DGGML_AVX512=OFF `
+            -DGGML_AVX512_VBMI=OFF `
+            -DGGML_AVX512_VNNI=OFF `
+            -DGGML_AVX_VNNI=OFF `
+            -DGGML_AMX_TILE=OFF `
+            -DGGML_AMX_INT8=OFF `
+            -DGGML_AMX_BF16=OFF `
+            -DGGML_CPU_ALL_VARIANTS=OFF `
+            -DBUILD_SHARED_LIBS=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify CPU configuration
+        shell: pwsh
+        run: |
+          Get-Content build/CMakeCache.txt |
+            Select-String "GGML_AVX|GGML_FMA|GGML_F16C|GGML_NATIVE|GGML_AMX"
+
+      - name: Compile
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Create portable package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force portable
+          New-Item -ItemType Directory -Force portable\models
+
+          Get-ChildItem build -Recurse -File |
+            Where-Object {
+              $_.Extension -eq ".dll" -or
+              $_.Name -in @(
+                "qwen-tts.exe",
+                "qwen-codec.exe",
+                "tts-server.exe"
+              )
+            } |
+            Copy-Item -Destination portable -Force
+
+          foreach ($exe in @(
+            "qwen-tts.exe",
+            "qwen-codec.exe",
+            "tts-server.exe",
+            "ggml-vulkan.dll"
+          )) {
+            if (-not (Test-Path "portable\$exe")) {
+              throw "Missing file: $exe"
+            }
+          }
+
+          Get-ChildItem portable
+
+      - name: Upload optimized Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Qwen3-TTS-Intel-i5-9500-Optimized
+          path: portable/
+          retention-days: 7
+          if-no-files-found: error
