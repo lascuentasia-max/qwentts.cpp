@@ -1,0 +1,93 @@
+name: Build Qwen3-TTS Windows Vulkan
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Download source code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          choco install vulkan-sdk -y --no-progress
+          $sdk = Get-ChildItem C:\VulkanSDK -Directory |
+            Sort-Object Name -Descending |
+            Select-Object -First 1
+          if (-not $sdk) {
+            throw "Vulkan SDK not found"
+          }
+          "VULKAN_SDK=$($sdk.FullName)" >> $env:GITHUB_ENV
+          "$($sdk.FullName)\Bin" >> $env:GITHUB_PATH
+
+      - name: Configure Vulkan build
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Ninja Multi-Config" `
+            -DGGML_VULKAN=ON `
+            -DGGML_CUDA=OFF `
+            -DGGML_NATIVE=OFF `
+            -DBUILD_SHARED_LIBS=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compile
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Create portable package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force portable
+          New-Item -ItemType Directory -Force portable\models
+
+          Get-ChildItem build -Recurse -File |
+            Where-Object {
+              $_.Extension -eq ".dll" -or
+              $_.Name -in @(
+                "qwen-tts.exe",
+                "qwen-codec.exe",
+                "tts-server.exe"
+              )
+            } |
+            Copy-Item -Destination portable -Force
+
+          foreach ($exe in @(
+            "qwen-tts.exe",
+            "qwen-codec.exe",
+            "tts-server.exe"
+          )) {
+            if (-not (Test-Path "portable\$exe")) {
+              throw "Missing executable: $exe"
+            }
+          }
+
+          if (-not (Test-Path "portable\ggml-vulkan.dll")) {
+            throw "Vulkan backend DLL not found"
+          }
+
+          Get-ChildItem portable
+
+      - name: Upload portable Windows Vulkan
+        uses: actions/upload-artifact@v4
+        with:
+          name: Qwen3-TTS-Vulkan-Windows-x64
+          path: portable/
+          retention-days: 7
+          if-no-files-found: error
